@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-PDF-книга -> текст по главам -> mp3 по главам.
+PDF-книга -> текст по главам -> mp3 по главам (локальная озвучка через Piper).
 
 Установка:
-    pip install pymupdf edge-tts
+    pip install pymupdf piper-tts
+    brew install ffmpeg          # для сборки mp3 (macOS)
 
 Использование:
     python book_to_audio.py BOOK.pdf --text-only     # только текст, проверить глазами
-    python book_to_audio.py BOOK.pdf                 # текст + озвучка (нужен интернет)
-    python book_to_audio.py BOOK.pdf --only 1 2 3    # только главы 1-3 (по номеру в списке)
-    python book_to_audio.py --list-voices            # русские голоса
+    python book_to_audio.py BOOK.pdf --only 1        # проба на одном разделе
+    python book_to_audio.py BOOK.pdf                 # вся книга
 """
 import argparse
-import asyncio
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -29,8 +30,10 @@ CODE_FONTS = ("consolas", "courier", "mono")
 TOP_MARGIN = 60
 BOTTOM_MARGIN = 30
 
-DEFAULT_VOICE = "ru-RU-DmitryNeural"  # мужской; женский: ru-RU-SvetlanaNeural
-CHUNK_CHARS = 4000  # edge-tts лучше кормить кусками
+# Русские голоса Piper: ru_RU-denis-medium, ru_RU-dmitri-medium (мужские),
+# ru_RU-irina-medium (женский), ru_RU-ruslan-medium (мужской)
+DEFAULT_VOICE = "ru_RU-denis-medium"
+VOICES_DIR = Path("voices")  # сюда скачиваются модели голосов
 
 
 # ---------- 1. Оглавление ----------
@@ -111,54 +114,54 @@ def extract_chapter(doc, start, end, title=""):
     return "\n".join(lines).strip()
 
 
-# ---------- 3. Озвучка ----------
+# ---------- 3. Озвучка (Piper) ----------
 
-def split_chunks(text, limit=CHUNK_CHARS):
-    """Режем по абзацам, не превышая limit символов."""
-    chunks, cur = [], ""
-    for para in text.split("\n"):
-        para = para.strip()
-        if not para:
-            continue
-        while len(para) > limit:  # очень длинный абзац режем по предложениям
-            cut = para.rfind(". ", 0, limit)
-            cut = cut + 1 if cut > 0 else limit
-            chunks.append(para[:cut])
-            para = para[cut:].strip()
-        if len(cur) + len(para) + 1 > limit:
-            chunks.append(cur)
-            cur = para
-        else:
-            cur = f"{cur}\n{para}" if cur else para
-    if cur:
-        chunks.append(cur)
-    return chunks
+def ensure_voice(voice):
+    """Скачивает модель голоса при первом запуске. Возвращает путь к .onnx."""
+    model = VOICES_DIR / f"{voice}.onnx"
+    if model.exists() and (VOICES_DIR / f"{voice}.onnx.json").exists():
+        return model
+    VOICES_DIR.mkdir(exist_ok=True)
+    print(f"Скачиваю голос {voice} (один раз, десятки МБ)...")
+    r = subprocess.run([sys.executable, "-m", "piper.download_voices",
+                        voice, "--download-dir", str(VOICES_DIR)])
+    if r.returncode != 0 or not model.exists():
+        sys.exit(
+            f"Не удалось скачать голос {voice}.\n"
+            f"Скачай вручную два файла ({voice}.onnx и {voice}.onnx.json) со страницы\n"
+            f"https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU\n"
+            f"и положи их в папку {VOICES_DIR}/"
+        )
+    return model
 
 
-async def synth_chapter(title, text, out_path, voice, rate):
-    import edge_tts
-    with open(out_path, "wb") as f:
-        # Название главы озвучиваем в начале
-        for chunk in split_chunks(f"{title}.\n{text}"):
-            for attempt in range(3):
-                try:
-                    comm = edge_tts.Communicate(chunk, voice, rate=rate)
-                    async for msg in comm.stream():
-                        if msg["type"] == "audio":
-                            f.write(msg["data"])
-                    break
-                except Exception as e:  # сеть моргнула -> повтор
-                    if attempt == 2:
-                        raise
-                    print(f"   повтор после ошибки: {e}")
-                    await asyncio.sleep(2)
-
-
-async def list_voices():
-    import edge_tts
-    for v in await edge_tts.list_voices():
-        if v["Locale"].startswith("ru-"):
-            print(v["ShortName"], "-", v["Gender"])
+def synth_chapter(title, text, out_path, model, speed, have_ffmpeg):
+    """Озвучивает главу целиком одним вызовом Piper. Пишет через временные файлы."""
+    wav = out_path.with_suffix(".wav")
+    body = f"{title}.\n\n{text}\n"
+    cmd = [sys.executable, "-m", "piper", "--model", str(model),
+           "--output_file", str(wav), "--length-scale", f"{1 / speed:.3f}"]
+    try:
+        r = subprocess.run(cmd, input=body.encode("utf-8"), capture_output=True)
+        if r.returncode != 0 or not wav.exists() or wav.stat().st_size == 0:
+            err = r.stderr.decode("utf-8", errors="replace")[-800:]
+            raise RuntimeError(f"Piper завершился с ошибкой:\n{err}")
+        if not have_ffmpeg:
+            return wav  # без ffmpeg остаётся WAV (большой)
+        tmp = out_path.with_suffix(".mp3.part")
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav),
+             "-codec:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", str(tmp)],
+            capture_output=True)
+        if r.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("ffmpeg не смог собрать mp3:\n" + r.stderr.decode(errors="replace"))
+        tmp.replace(out_path)
+        wav.unlink(missing_ok=True)
+        return out_path
+    except BaseException:
+        wav.unlink(missing_ok=True)
+        raise
 
 
 # ---------- main ----------
@@ -170,25 +173,27 @@ def safe_name(s):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pdf", nargs="?")
+    ap.add_argument("pdf")
     ap.add_argument("--out", default="audiobook")
     ap.add_argument("--voice", default=DEFAULT_VOICE)
-    ap.add_argument("--rate", default="+0%", help='скорость, например "+10%%" или "-5%%"')
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="скорость речи: 1.0 обычная, 1.15 быстрее, 0.9 медленнее")
     ap.add_argument("--text-only", action="store_true")
     ap.add_argument("--only", nargs="*", type=int, help="номера глав из списка (с 1)")
-    ap.add_argument("--list-voices", action="store_true")
     args = ap.parse_args()
-
-    if args.list_voices:
-        asyncio.run(list_voices())
-        return
-    if not args.pdf:
-        ap.error("укажи PDF")
 
     doc = pymupdf.open(args.pdf)
     chapters = get_chapters(doc)
     if not chapters:
         sys.exit("В PDF нет закладок. Скажи Claude, сделаем разбивку по заголовкам.")
+
+    model = None
+    have_ffmpeg = shutil.which("ffmpeg") is not None
+    if not args.text_only:
+        if not have_ffmpeg:
+            print("ВНИМАНИЕ: ffmpeg не найден, получатся тяжёлые WAV вместо mp3. "
+                  "Установи: brew install ffmpeg")
+        model = ensure_voice(args.voice)
 
     out = Path(args.out)
     out.mkdir(exist_ok=True)
@@ -201,13 +206,15 @@ def main():
         base = f"{n:02d}_{safe_name(title)}"
         (out / f"{base}.txt").write_text(f"{title}\n\n{text}\n", encoding="utf-8")
         print(f"[{n:02d}] {title}  (стр. {s + 1}-{e + 1}, {len(text)} симв.)")
-        if not args.text_only:
-            mp3 = out / f"{base}.mp3"
-            if mp3.exists() and mp3.stat().st_size > 0:
-                print("     уже есть, пропускаю")
-                continue
-            asyncio.run(synth_chapter(title, text, mp3, args.voice, args.rate))
-            print(f"     -> {mp3.name}")
+        if args.text_only:
+            continue
+        mp3 = out / f"{base}.mp3"
+        wav = out / f"{base}.wav"
+        if (mp3.exists() and mp3.stat().st_size > 0) or (not have_ffmpeg and wav.exists()):
+            print("     уже есть, пропускаю")
+            continue
+        res = synth_chapter(title, text, mp3, model, args.speed, have_ffmpeg)
+        print(f"     -> {res.name}")
 
 
 if __name__ == "__main__":
